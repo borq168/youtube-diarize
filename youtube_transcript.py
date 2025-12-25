@@ -18,6 +18,7 @@ Examples:
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -192,53 +193,78 @@ def parse_retry_delay(error_message: str) -> float:
     return 60.0  # Default
 
 
-def get_video_metadata_ytdlp(youtube_url: str) -> dict:
+def get_video_metadata_ytdlp(youtube_url: str, max_retries: int = 3) -> dict | None:
     """
-    Use yt-dlp to get accurate video metadata.
+    Use yt-dlp to get accurate video metadata with retry logic.
+    
+    Args:
+        youtube_url: YouTube video URL
+        max_retries: Maximum number of retry attempts (default: 3)
     
     Returns:
         dict with keys: title, duration_seconds, duration_minutes, uploader, description
+        None if all retries fail
     """
-    try:
-        result = subprocess.run(
-            [
-                "yt-dlp",
-                "--no-download",
-                "--print", "%(title)s",
-                "--print", "%(duration)s",
-                "--print", "%(uploader)s",
-                "--print", "%(description).500s",
-                youtube_url
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        
-        if result.returncode != 0:
-            print(f"  yt-dlp warning: {result.stderr}")
-            return None
-        
-        lines = result.stdout.strip().split('\n')
-        if len(lines) >= 2:
-            title = lines[0].strip()
-            duration_seconds = int(float(lines[1].strip()))
-            uploader = lines[2].strip() if len(lines) > 2 else "Unknown"
-            description = lines[3].strip() if len(lines) > 3 else ""
+    for attempt in range(1, max_retries + 1):
+        try:
+            if attempt > 1:
+                print(f"  Retry {attempt}/{max_retries}...")
             
-            return {
-                "title": title,
-                "duration_seconds": duration_seconds,
-                "duration_minutes": (duration_seconds + 59) // 60,  # Round up
-                "uploader": uploader,
-                "description": description[:500]
-            }
-    except FileNotFoundError:
-        print("  yt-dlp not found. Install with: brew install yt-dlp")
-    except subprocess.TimeoutExpired:
-        print("  yt-dlp timeout")
-    except Exception as e:
-        print(f"  yt-dlp error: {e}")
+            result = subprocess.run(
+                [
+                    "yt-dlp",
+                    "--no-download",
+                    "--print", "%(title)s",
+                    "--print", "%(duration)s",
+                    "--print", "%(uploader)s",
+                    "--print", "%(description).500s",
+                    youtube_url
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60  # Increased timeout
+            )
+            
+            if result.returncode != 0:
+                print(f"  yt-dlp warning: {result.stderr[:200]}")
+                if attempt < max_retries:
+                    time.sleep(2 ** attempt)  # Exponential backoff
+                    continue
+                return None
+            
+            lines = result.stdout.strip().split('\n')
+            if len(lines) >= 2:
+                title = lines[0].strip()
+                duration_seconds = int(float(lines[1].strip()))
+                uploader = lines[2].strip() if len(lines) > 2 else "Unknown"
+                description = lines[3].strip() if len(lines) > 3 else ""
+                
+                return {
+                    "title": title,
+                    "duration_seconds": duration_seconds,
+                    "duration_minutes": (duration_seconds + 59) // 60,  # Round up
+                    "uploader": uploader,
+                    "description": description[:500]
+                }
+            else:
+                print(f"  yt-dlp returned unexpected output")
+                if attempt < max_retries:
+                    time.sleep(2 ** attempt)
+                    continue
+                    
+        except FileNotFoundError:
+            print("  ✗ yt-dlp not found. Install with: brew install yt-dlp")
+            return None  # No point retrying if yt-dlp is not installed
+        except subprocess.TimeoutExpired:
+            print(f"  yt-dlp timeout (attempt {attempt}/{max_retries})")
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)
+                continue
+        except Exception as e:
+            print(f"  yt-dlp error: {e}")
+            if attempt < max_retries:
+                time.sleep(2 ** attempt)
+                continue
     
     return None
 
@@ -283,6 +309,69 @@ def create_segment_prompt(
 {language_instruction}
 
 直接输出转录内容，不需要额外的格式或说明："""
+    
+    return prompt
+
+
+def create_batch_transcription_prompt(
+    segments: list[dict],
+    language: str = "auto",
+    known_speakers: list[str] | None = None,
+    video_title: str | None = None
+) -> str:
+    """
+    Create the prompt for batch transcription of multiple video segments.
+    
+    This prompt is designed to:
+    1. Process all segments in a single request
+    2. Maintain context continuity between segments
+    3. Use consistent speaker identification across segments
+    """
+    
+    language_instruction = ""
+    if language == "zh":
+        language_instruction = "请用中文输出转录内容。"
+    elif language == "en":
+        language_instruction = "Please output the transcript in English."
+    elif language == "auto":
+        language_instruction = "保持原始语言输出，如果视频是中文就用中文，英文就用英文。"
+    
+    speaker_context = ""
+    if known_speakers:
+        speaker_context = f"\n已知说话人：{', '.join(known_speakers)}。请在所有片段中统一使用这些名字标注。"
+    
+    title_context = ""
+    if video_title:
+        title_context = f"\n视频标题：{video_title}"
+    
+    # Build segment list description
+    segment_list = "\n".join([
+        f"- 片段 {i+1}: {seg['start_str']} - {seg['end_str']}"
+        for i, seg in enumerate(segments)
+    ])
+    
+    prompt = f"""请完整转录上面提供的所有视频片段。{title_context}
+
+共有 {len(segments)} 个连续片段：
+{segment_list}
+
+转录要求：
+1. 识别所有说话人，在所有片段中保持一致的说话人标注{speaker_context}
+2. 如果无法确定身份，使用 "Speaker 1", "Speaker 2" 等标注，并在所有片段中保持一致
+3. 每段对话格式：**[说话人名字]**: 说话内容
+4. 完整转录每个片段的所有对话，不要跳过或总结
+5. 保留语气词、停顿（如：嗯、啊、呃）
+6. 多人同时说话用 [同时] 标注
+7. 注意片段衔接：如果某句话跨越片段边界，请合理处理，避免重复或遗漏
+
+{language_instruction}
+
+输出格式要求：
+- 每个片段用 "### 📍 [开始时间] - [结束时间]" 作为标题
+- 片段之间用空行分隔
+- 直接输出转录内容，不需要其他说明
+
+请开始转录："""
     
     return prompt
 
@@ -419,7 +508,7 @@ def transcribe_youtube_video(
     api_keys: list[str],
     language: str = "auto",
     model_name: str = "gemini-3-flash-preview",
-    segment_minutes: int = 10,
+    segment_minutes: int = 15,
     video_duration_minutes: int | None = None
 ) -> tuple[str, dict]:
     """
@@ -474,7 +563,16 @@ def transcribe_youtube_video(
         print(f"  ✓ Duration: {video_info['duration_minutes']} minutes ({ytdlp_info['duration_seconds']} seconds)")
         print(f"  ✓ Uploader: {video_info['uploader']}")
     else:
-        print("  ⚠ Could not get metadata via yt-dlp, using defaults")
+        # Check if user provided duration override
+        if not video_duration_minutes:
+            print("  ✗ Could not get metadata via yt-dlp after all retries")
+            print("\n❌ Cannot proceed without video duration.")
+            print("   Please either:")
+            print("   1. Check your network connection and try again")
+            print("   2. Provide duration manually with -d flag, e.g.: -d 60 (for 60 minutes)")
+            raise ValueError("Failed to get video metadata and no duration provided")
+        else:
+            print("  ⚠ Could not get metadata via yt-dlp, using user-provided duration")
     
     # Override with user-provided duration if specified
     if video_duration_minutes:
@@ -515,13 +613,29 @@ def transcribe_youtube_video(
     except Exception as e:
         print(f"  ⚠ Speaker identification failed: {e}")
     
-    # Step 3: Calculate segments
-    segment_count = (duration + segment_minutes - 1) // segment_minutes  # Ceiling division
-    segments = []
+    # Step 3: Calculate segments (15 min each, max 10 segments)
+    # For batch processing: use larger segments but limit to 10 max
+    MAX_SEGMENTS = 10
+    MIN_SEGMENT_MINUTES = 15
     
+    # Calculate optimal segment size
+    duration_seconds = duration * 60
+    
+    # First, try with the user-specified segment size
+    segment_count = (duration + segment_minutes - 1) // segment_minutes
+    
+    # If too many segments, dynamically adjust segment size to exactly MAX_SEGMENTS
+    # Example: 180 min video -> ceil(180/10) = 18 min segments -> exactly 10 segments
+    if segment_count > MAX_SEGMENTS:
+        # Use ceiling division to get the minimum segment length for MAX_SEGMENTS
+        segment_minutes = math.ceil(duration / MAX_SEGMENTS)
+        segment_count = MAX_SEGMENTS
+        print(f"  Video is {duration} min, adjusted to {segment_minutes} min/segment × {segment_count} segments")
+    
+    segments = []
     for i in range(segment_count):
         start_sec = i * segment_minutes * 60
-        end_sec = min((i + 1) * segment_minutes * 60, duration * 60)
+        end_sec = min((i + 1) * segment_minutes * 60, duration_seconds)
         segments.append({
             "start_sec": start_sec,
             "end_sec": end_sec,
@@ -531,63 +645,74 @@ def transcribe_youtube_video(
     
     print(f"\nWill process {len(segments)} segments of ~{segment_minutes} minutes each")
     
-    # Step 4: Transcribe each segment using video clipping
+    # Step 4: Batch transcribe segments in chunks to avoid output token limits
+    # Process 3 segments per batch to balance efficiency and reliability
+    SEGMENTS_PER_BATCH = 3
     all_transcripts = []
     
-    for idx, seg in enumerate(segments):
-        segment_num = idx + 1
-        print(f"\n[{segment_num + 2}/{len(segments) + 2}] Transcribing {seg['start_str']} - {seg['end_str']}...")
+    # Split segments into batches
+    batches = [segments[i:i + SEGMENTS_PER_BATCH] for i in range(0, len(segments), SEGMENTS_PER_BATCH)]
+    
+    for batch_idx, batch in enumerate(batches):
+        batch_num = batch_idx + 1
+        batch_start = batch[0]['start_str']
+        batch_end = batch[-1]['end_str']
+        print(f"\n[{batch_num + 2}/{len(batches) + 2}] Batch {batch_num}/{len(batches)}: {batch_start} - {batch_end} ({len(batch)} segments)")
         
-        prompt = create_segment_prompt(
-            start_time=seg['start_str'],
-            end_time=seg['end_str'],
-            segment_num=segment_num,
-            total_segments=len(segments),
+        # Build parts array for this batch
+        parts = []
+        for i, seg in enumerate(batch):
+            # Add label for each segment
+            global_seg_num = batch_idx * SEGMENTS_PER_BATCH + i + 1
+            parts.append(types.Part(text=f"[片段 {global_seg_num}: {seg['start_str']} - {seg['end_str']}]"))
+            # Add video segment with clipping
+            parts.append(
+                types.Part(
+                    file_data=types.FileData(file_uri=youtube_url),
+                    video_metadata=types.VideoMetadata(
+                        start_offset=f"{seg['start_sec']}s",
+                        end_offset=f"{seg['end_sec']}s"
+                    )
+                )
+            )
+        
+        # Add the batch transcription prompt
+        batch_prompt = create_batch_transcription_prompt(
+            segments=batch,
             language=language,
             known_speakers=video_info.get('participants'),
             video_title=video_info.get('title')
         )
+        parts.append(types.Part(text=batch_prompt))
         
-        # Use video_metadata with start_offset and end_offset for clipping
-        transcript_text = generate_content_with_rotation(
+        # Make the batch request
+        transcript_response = generate_content_with_rotation(
             key_rotator=key_rotator,
             model=model_path,
-            contents=types.Content(
-                parts=[
-                    types.Part(
-                        file_data=types.FileData(file_uri=youtube_url),
-                        video_metadata=types.VideoMetadata(
-                            start_offset=f'{seg["start_sec"]}s',
-                            end_offset=f'{seg["end_sec"]}s'
-                        )
-                    ),
-                    types.Part(text=prompt)
-                ]
-            )
+            contents=types.Content(parts=parts)
         )
         
-        if transcript_text:
-            all_transcripts.append({
-                "segment": segment_num,
-                "start": seg['start_str'],
-                "end": seg['end_str'],
-                "content": transcript_text
-            })
-            print(f"  ✓ Got {len(transcript_text)} characters")
+        if transcript_response:
+            print(f"  ✓ Got {len(transcript_response)} characters")
+            all_transcripts.append(transcript_response)
         else:
-            all_transcripts.append({
-                "segment": segment_num,
-                "start": seg['start_str'],
-                "end": seg['end_str'],
-                "content": f"[转录失败：API返回空响应，请稍后重试此段]"
-            })
-            print(f"  ✗ Failed after all retries")
+            print(f"  ✗ Batch transcription failed")
+            # Create placeholder for failed batch
+            failed_content = "\n\n".join([
+                f"### 📍 {seg['start_str']} - {seg['end_str']}\n\n[转录失败：API返回空响应，请稍后重试]"
+                for seg in batch
+            ])
+            all_transcripts.append(failed_content)
         
-        # Small delay between segments
-        time.sleep(1.0)
+        # Small delay between batches
+        if batch_idx < len(batches) - 1:
+            time.sleep(2.0)
     
-    # Step 5: Combine all segments
-    print("\nCombining segments...")
+    # Combine all batch results
+    transcript_content = "\n\n".join(all_transcripts)
+    
+    # Step 5: Build final transcript
+    print("\nBuilding final transcript...")
     
     combined_transcript = f"""## 视频信息
 
@@ -601,12 +726,8 @@ def transcribe_youtube_video(
 
 ## 转录内容
 
+{transcript_content}
 """
-    
-    for seg in all_transcripts:
-        combined_transcript += f"### 📍 {seg['start']} - {seg['end']}\n\n"
-        combined_transcript += seg['content']
-        combined_transcript += "\n\n"
     
     return combined_transcript, video_info
 
@@ -660,8 +781,8 @@ def main():
     parser.add_argument(
         "-s", "--segment-minutes",
         type=int,
-        default=10,
-        help="Duration of each segment in minutes (default: 10)"
+        default=15,
+        help="Duration of each segment in minutes (default: 15, max 10 segments per video)"
     )
     parser.add_argument(
         "-d", "--duration",

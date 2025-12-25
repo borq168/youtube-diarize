@@ -1,3 +1,5 @@
 .env
 my_transcript*
 .venv/
+output/
+__pycache__/
